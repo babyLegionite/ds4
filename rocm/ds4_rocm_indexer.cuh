@@ -309,6 +309,46 @@ __device__ __forceinline__ static bool topk_score_better(float av, uint32_t ai, 
     return av > bv || (av == bv && ai < bi);
 }
 
+template <uint32_t THREADS>
+__global__ static void indexer_top1_rows_kernel(
+        uint32_t *selected,
+        const float *scores,
+        uint32_t n_comp,
+        uint32_t n_tokens) {
+    const uint32_t token = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    if (token >= n_tokens) return;
+
+    const float *row = scores + (uint64_t)token * n_comp;
+    float best_value = -INFINITY;
+    uint32_t best_index = 0u;
+    for (uint32_t i = tid; i < n_comp; i += THREADS) {
+        const float value = row[i];
+        if (topk_score_better(value, i, best_value, best_index)) {
+            best_value = value;
+            best_index = i;
+        }
+    }
+
+    __shared__ float values[THREADS];
+    __shared__ uint32_t indices[THREADS];
+    values[tid] = best_value;
+    indices[tid] = best_index;
+    __syncthreads();
+
+    for (uint32_t stride = THREADS / 2u; stride > 0u; stride >>= 1u) {
+        if (tid < stride &&
+            topk_score_better(values[tid + stride], indices[tid + stride],
+                              values[tid], indices[tid])) {
+            values[tid] = values[tid + stride];
+            indices[tid] = indices[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) selected[token] = indices[0];
+}
+
 /* DSpark Markov correction: select argmax(logits + W2 * W1[prev]) without
  * moving the vocabulary row back to the host. W1 and W2 are Q8_0. */
 __global__ static void dspark_markov_argmax_kernel(
@@ -381,7 +421,9 @@ __global__ static void dspark_markov_argmax_kernel(
 }
 
 __device__ __forceinline__ static uint32_t topk_float_ordered_key(float v) {
-    const uint32_t u = __float_as_uint(v);
+    uint32_t u = __float_as_uint(v);
+    /* Match the comparison sort's equal treatment of signed zeros. */
+    if ((u & 0x7fffffffu) == 0u) u = 0u;
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
@@ -587,26 +629,33 @@ __global__ static void indexer_topk_pow2_u16_kernel(
     }
 }
 
-template <uint32_t SORT_N>
+template <uint32_t SORT_N, bool causal>
 __global__ static void indexer_topk_chunk_pow2_kernel(
         uint32_t *candidates,
         const float *scores,
-        uint32_t n_comp,
+        uint32_t score_stride,
         uint32_t n_tokens,
         uint32_t top_k,
-        uint32_t candidate_stride) {
+        uint32_t candidate_stride, uint32_t start, uint32_t ratio) {
     uint32_t t = blockIdx.x;
     uint32_t chunk = blockIdx.y;
     uint32_t tid = threadIdx.x;
     if (t >= n_tokens) return;
 
     const uint32_t chunk_start = chunk * SORT_N;
-    if (chunk_start >= n_comp) return;
+    const uint32_t n_comp = causal ? (start + t + 1u) / ratio : score_stride;
+    /* A batch can cross a chunk boundary. Pad the entire absent chunk
+     * so later merges never read stale indices from scratch. */
+    if (chunk_start >= n_comp) {
+        uint32_t *out = candidates + (uint64_t)t * candidate_stride + chunk * top_k;
+        for (uint32_t i = tid; i < top_k; i += blockDim.x) out[i] = UINT32_MAX;
+        return;
+    }
     const uint32_t chunk_n = n_comp - chunk_start < SORT_N ? n_comp - chunk_start : SORT_N;
     __shared__ float vals[SORT_N];
     __shared__ uint32_t idxs[SORT_N];
 
-    const float *row = scores + (uint64_t)t * n_comp;
+    const float *row = scores + (uint64_t)t * score_stride;
     for (uint32_t i = tid; i < SORT_N; i += blockDim.x) {
         if (i < chunk_n) {
             vals[i] = row[chunk_start + i];
@@ -924,6 +973,47 @@ extern "C" int ds4_gpu_indexer_scores_decode_batch_tensor(
                                  n_head, head_dim, ratio, scale, 1);
 }
 
+/* For causal rows the first pass only admits visible keys. The ordinary
+ * merges then see valid indices or UINT32_MAX, just as for dense rows.
+ * The score stride remains the physical width throughout. */
+template <bool causal>
+static int indexer_topk_tree(ds4_gpu_tensor *selected, const ds4_gpu_tensor *scores,
+        uint32_t width, uint32_t rows, uint32_t top_k, uint32_t start, uint32_t ratio) {
+    const uint32_t visible = causal ? (start + rows) / ratio : width;
+    const uint32_t chunks = 1u + (visible - 1u) / 4096u;
+    const uint32_t group = 4096u / top_k;
+    if (chunks > UINT32_MAX / top_k) return 0;
+    uint32_t stride = chunks * top_k;
+    uint64_t scratch = stride;
+    for (uint32_t sets = chunks; sets > group;) {
+        sets = (sets + group - 1u) / group;
+        scratch += (uint64_t)sets * top_k;
+    }
+    if (scratch > UINT64_MAX / rows / sizeof(uint32_t)) return 0;
+    uint32_t *cur = (uint32_t *)cuda_tmp_alloc(scratch * rows * sizeof(uint32_t), "indexer topk tree");
+    if (!cur) return 0;
+    const float *input = (const float *)scores->ptr;
+    indexer_topk_chunk_pow2_kernel<4096, causal><<<dim3(rows, chunks), 1024>>>(
+        cur, input, width, rows, top_k, stride, start, ratio);
+    if (!cuda_ok(cudaGetLastError(), "indexer topk chunk launch")) return 0;
+
+    uint32_t sets = chunks;
+    while (sets > group) {
+        const uint32_t next_sets = (sets + group - 1u) / group;
+        const uint32_t next_stride = next_sets * top_k;
+        uint32_t *next = cur + (uint64_t)rows * stride;
+        indexer_topk_tree_merge_pow2_kernel<4096><<<dim3(rows, next_sets), 1024>>>(
+            next, cur, input, width, rows, top_k, sets, group, stride, next_stride);
+        if (!cuda_ok(cudaGetLastError(), "indexer topk tree merge launch")) return 0;
+        cur = next;
+        sets = next_sets;
+        stride = next_stride;
+    }
+    indexer_topk_merge_pow2_kernel<4096><<<rows, 1024>>>((uint32_t *)selected->ptr,
+        cur, input, width, rows, top_k, sets * top_k, stride);
+    return cuda_ok(cudaGetLastError(), "indexer topk tree final launch");
+}
+
 extern "C" int ds4_gpu_indexer_topk_tensor(
         ds4_gpu_tensor       *selected,
         const ds4_gpu_tensor *scores,
@@ -935,6 +1025,17 @@ extern "C" int ds4_gpu_indexer_topk_tensor(
         scores->bytes < (uint64_t)n_tokens * n_comp * sizeof(float) ||
         selected->bytes < (uint64_t)n_tokens * top_k * sizeof(uint32_t)) {
         return 0;
+    }
+    if (top_k == 1u) {
+        /* At decode time this is also the vocabulary argmax. Give a
+         * full 262K row more lanes while keeping the same tie rule. */
+        uint32_t *ids = (uint32_t *)selected->ptr;
+        const float *row = (const float *)scores->ptr;
+        if (n_tokens <= 2 && n_comp >= 65536)
+            indexer_top1_rows_kernel<1024><<<n_tokens, 1024>>>(ids, row, n_comp, n_tokens);
+        else
+            indexer_top1_rows_kernel<256><<<n_tokens, 256>>>(ids, row, n_comp, n_tokens);
+        return cuda_ok(cudaGetLastError(), "indexer top1 rows launch");
     }
     if (top_k == 512u && n_comp <= 1024u) {
         indexer_topk_1024_kernel<<<n_tokens, 1024>>>((uint32_t *)selected->ptr,
@@ -1088,68 +1189,8 @@ extern "C" int ds4_gpu_indexer_topk_tensor(
                                                                n_comp, n_tokens, top_k);
         return cuda_ok(cudaGetLastError(), "indexer topk 8192x2048 launch");
     }
-    if (top_k == 512u || top_k == 1024u || top_k == 2048u) {
-        const uint32_t chunk_n = 4096u;
-        const uint32_t n_chunks = (n_comp + chunk_n - 1u) / chunk_n;
-        const uint32_t merge_group = chunk_n / top_k;
-        const uint64_t candidate_stride64 = (uint64_t)n_chunks * top_k;
-        if (candidate_stride64 > UINT32_MAX) return 0;
-        const uint32_t candidate_stride = (uint32_t)candidate_stride64;
-        uint32_t n_sets = n_chunks;
-        uint64_t scratch_u32_per_token = candidate_stride;
-        while (n_sets > merge_group) {
-            n_sets = (n_sets + merge_group - 1u) / merge_group;
-            scratch_u32_per_token += (uint64_t)n_sets * top_k;
-        }
-        if (scratch_u32_per_token > UINT64_MAX / n_tokens / sizeof(uint32_t)) return 0;
-        const uint64_t tmp_bytes = (uint64_t)n_tokens * scratch_u32_per_token * sizeof(uint32_t);
-        uint32_t *scratch = (uint32_t *)cuda_tmp_alloc(tmp_bytes, "indexer topk tree");
-        if (!scratch) return 0;
-
-        uint32_t *cur = scratch;
-        n_sets = n_chunks;
-        uint32_t cur_stride = candidate_stride;
-        dim3 grid_chunks(n_tokens, n_chunks, 1);
-        indexer_topk_chunk_pow2_kernel<4096><<<grid_chunks, 1024>>>(cur,
-                                                                    (const float *)scores->ptr,
-                                                                    n_comp,
-                                                                    n_tokens,
-                                                                    top_k,
-                                                                    candidate_stride);
-        if (!cuda_ok(cudaGetLastError(), "indexer topk chunk launch")) return 0;
-
-        while (n_sets > merge_group) {
-            const uint32_t next_sets = (n_sets + merge_group - 1u) / merge_group;
-            const uint32_t next_stride = next_sets * top_k;
-            uint32_t *next = cur + (uint64_t)n_tokens * cur_stride;
-            dim3 grid_merge(n_tokens, next_sets, 1);
-            indexer_topk_tree_merge_pow2_kernel<4096><<<grid_merge, 1024>>>(
-                    next,
-                    cur,
-                    (const float *)scores->ptr,
-                    n_comp,
-                    n_tokens,
-                    top_k,
-                    n_sets,
-                    merge_group,
-                    cur_stride,
-                    next_stride);
-            if (!cuda_ok(cudaGetLastError(), "indexer topk tree merge launch")) return 0;
-            cur = next;
-            n_sets = next_sets;
-            cur_stride = next_stride;
-        }
-
-        indexer_topk_merge_pow2_kernel<4096><<<n_tokens, 1024>>>((uint32_t *)selected->ptr,
-                                                                 cur,
-                                                                 (const float *)scores->ptr,
-                                                                 n_comp,
-                                                                 n_tokens,
-                                                                 top_k,
-                                                                 n_sets * top_k,
-                                                                 cur_stride);
-        return cuda_ok(cudaGetLastError(), "indexer topk tree final launch");
-    }
+    if (top_k == 512u || top_k == 1024u || top_k == 2048u)
+        return indexer_topk_tree<false>(selected, scores, n_comp, n_tokens, top_k, 0, 1);
     indexer_topk_kernel<<<n_tokens, 1>>>((uint32_t *)selected->ptr,
                                          (const float *)scores->ptr,
                                          n_comp, n_tokens, top_k);

@@ -14,7 +14,11 @@
 
 #pragma once
 
+#if defined(GGML_USE_HIP)
+#include "vendors/hip.h"
+#else
 #include <cuda_runtime.h>
+#endif
 #include <stddef.h>
 #include <stdint.h>
 
@@ -273,6 +277,21 @@ int ds4_mmq_mxfp4_moe(
     int             n_expert_used,
     cudaStream_t    stream);
 
+// As above, with a known upper bound on the rows assigned to one expert.
+// Only the launch grid is shortened. The activation and output layouts stay the same.
+int ds4_mmq_mxfp4_moe_bounded(
+    const void    * W,
+    const float   * X_f32,
+    const int32_t * ids,
+    float         * out_f32,
+    int             M,
+    int             K,
+    int             n_tokens,
+    int             n_experts,
+    int             n_expert_used,
+    int             rows_per_expert,
+    cudaStream_t    stream);
+
 // Paired MoE entries. Compute gate AND up over the same activation in a
 // single call so the Q8_1 quantize of X (and the mm_ids_helper bookkeeping)
 // happens once instead of twice. Both weights must be the same quant type
@@ -319,7 +338,8 @@ int ds4_mmq_iq2_xxs_moe_pair_soa(
  * assignment map once, runs the paired gate/up MMQs, computes clamp +
  * SwiGLU + router weighting in mid_f32, then gathers and quantizes those
  * rows for the Q2_K down MMQ through the same ids_dst/expert_bounds.  No
- * second mm_ids_helper; gate/up/mid/down keep the pair-major layout. */
+ * second mm_ids_helper; gate/up/mid/down keep the pair-major layout.
+ * preserve_reduction retains the raw MMQ accumulation order instead of D2R. */
 int ds4_mmq_iq2_xxs_q2_K_moe_fused_soa(
     const void    * W_gate_soa,
     const void    * W_up_soa,
@@ -338,6 +358,7 @@ int ds4_mmq_iq2_xxs_q2_K_moe_fused_soa(
     int             n_experts,
     int             n_expert_used,
     float           clamp,
+    int             preserve_reduction,
     cudaStream_t    stream);
 
 /* Aligned-artifact production fast path: gate/up stay in registers, weighted
@@ -375,6 +396,16 @@ int ds4_mmq_iq2_xxs_q2_K_moe_fused_direct_soa(
     int             n_expert_used,
     float           clamp,
     cudaStream_t    stream);
+
+int ds4_mmq_iq2_xxs_q2_K_moe_fused_direct_scratch_sizes(
+    int     expert_mid_dim,
+    int     expert_in_dim,
+    int     n_tokens,
+    int     n_experts,
+    int     n_expert_used,
+    size_t *input_q8_bytes,
+    size_t *down_q8_bytes,
+    size_t *work_bytes);
 
 int ds4_mmq_q4_K_moe_pair(
     const void    * W_a,
@@ -573,6 +604,19 @@ int ds4_mmq_q8_0_aligned_dense_vec(
     int           K,
     cudaStream_t  stream);
 
+// Decode-only pair: quantize the shared activation once and compute both
+// aligned projections in one row-concatenated launch.
+int ds4_mmq_q8_0_aligned_dense_vec_pair(
+    const void  * W0_aligned,
+    const void  * W1_aligned,
+    const float * X_f32,
+    float       * out0_f32,
+    float       * out1_f32,
+    int           M0,
+    int           M1,
+    int           K,
+    cudaStream_t  stream);
+
 int ds4_mmq_iq2_xxs_aligned_moe_vec(
     const void    * W_aligned,
     const float   * X_f32,
@@ -671,6 +715,23 @@ int ds4_mmq_mxfp4_moe_down_sum6_vec(
     const void    * W,
     const float   * X_f32,
     const int32_t * ids,
+    float         * out_f32,
+    int             M,
+    int             K,
+    int             n_tokens,
+    int             n_experts,
+    int             n_expert_used,
+    cudaStream_t    stream);
+
+/* Generalized routed-expert down + weighted sum across n_expert_used slots
+ * (weights may be NULL for unweighted sum). Supports arbitrary n_expert_used
+ * with specialized fast paths for top_k=4, 6, 8 and high-occupancy small tiles
+ * for narrow latent dims (e.g. Mistral 5 Nano LD=512 / Flash LD=1024). */
+int ds4_mmq_mxfp4_moe_down_sum_vec(
+    const void    * W,
+    const float   * X_f32,
+    const int32_t * ids,
+    const float   * weights,
     float         * out_f32,
     int             M,
     int             K,
@@ -830,6 +891,17 @@ int ds4_mmq_q4_K_moe_pair_raw_vec(
     int             n_expert_used,
     cudaStream_t    stream);
 
+// Project a common input into several Q8_0 matrices. The temporary
+// Q8_1 activation is prepared once and stays live through the last product.
+typedef struct {
+    const void *w;
+    float *out;
+    int rows;
+} ds4_mmq_projection;
+
+int ds4_mmq_q8_0_project(const ds4_mmq_projection *proj, int count,
+                         const float *x, int n, int k, cudaStream_t stream);
+
 // Dense vector matmul entry (Step 6). Same shape semantics as
 // ds4_mmq_q8_0_dense but routed through mmvq for batch counts that
 // favour the vec path (n_tokens <= 8 on Blackwell).
@@ -845,11 +917,22 @@ int ds4_mmq_q8_0_dense_vec(
     int           K,
     cudaStream_t  stream);
 
-// Set the thread-local stream that the internal cuda pool uses for
-// cudaMallocAsync / cudaFreeAsync.  Defaults to cudaStreamPerThread.
+int ds4_mmq_q4_K_dense_pair_vec(
+    const void  * W0_q4_K,
+    const void  * W1_q4_K,
+    const float * X_f32,
+    float       * out0_f32,
+    float       * out1_f32,
+    int           M,
+    int           K,
+    cudaStream_t  stream);
+
+// Set the thread-local stream used for internal stream-ordered scratch.
+// Defaults to cudaStreamPerThread.
 // Step 8 (CUDA Graphs) calls this with the capture stream so pool
 // allocations land on the captured stream and don't invalidate capture.
-// Pass NULL to reset to cudaStreamPerThread.
+// Pass cudaStreamPerThread to restore the default; NULL selects the legacy
+// default stream.
 void ds4_pool_set_stream(cudaStream_t stream);
 
 #ifdef __cplusplus
